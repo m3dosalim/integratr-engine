@@ -140,6 +140,38 @@ class LiteLLMClient:
                 + response.text
             )
 
+    def block_key(self, virtual_key):
+        # Step 1. Stop new model calls on this key. Remove deletes the key instead.
+        response = self.http.post(
+            self.base_url + "/key/block",
+            headers=self._admin_headers(),
+            timeout=10.0,
+            json={"key": virtual_key},
+        )
+        if response.status_code != 200:
+            raise LiteLLMError(
+                "LiteLLM key block failed with status "
+                + str(response.status_code)
+                + ": "
+                + response.text
+            )
+
+    def unblock_key(self, virtual_key):
+        # Step 1. Allow model calls on this key again after a disable.
+        response = self.http.post(
+            self.base_url + "/key/unblock",
+            headers=self._admin_headers(),
+            timeout=10.0,
+            json={"key": virtual_key},
+        )
+        if response.status_code != 200:
+            raise LiteLLMError(
+                "LiteLLM key unblock failed with status "
+                + str(response.status_code)
+                + ": "
+                + response.text
+            )
+
     def get_spend_logs(self, virtual_key, request_id):
         # Step 1. Read this Pipe's key from the proxy spend log.
         # summarize=false asks for individual calls, not a rolled-up total.

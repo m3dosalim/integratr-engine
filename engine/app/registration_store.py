@@ -193,6 +193,20 @@ class RegistrationStore:
                 (pipe_id,),
             )
 
+    def mark_enabled(self, pipe_id):
+        # Flip the admin choice back to active.
+        # Leave the health address, key, and schemas alone.
+        with self.lock:
+            self.connection.execute(
+                """
+                UPDATE integratr.pipes
+                SET desired_state = 'active',
+                    disabled_at = NULL
+                WHERE id = %s
+                """,
+                (pipe_id,),
+            )
+
     def set_health_state(self, pipe_id, health_state, health_reason):
         with self.lock:
             self.connection.execute(

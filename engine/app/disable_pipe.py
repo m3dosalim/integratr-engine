@@ -1,13 +1,15 @@
 # Engine-side disable.
 # This tells the Pipe to stop new work and background work.
-# The virtual key is not revoked here. Remove is the flow that revokes the key.
+# Then it blocks the virtual key in LiteLLM so no new spend can arrive.
+# Remove is the flow that deletes the key.
 
 import httpx
 
 from app.action_result import ok, reject
+from app.litellm_client import LiteLLMError
 
 
-def disable_pipe(pipe_id, store, http):
+def disable_pipe(pipe_id, store, http, litellm):
     # Step 1. Load the registration record.
     pipe = store.get_pipe(pipe_id)
     if pipe is None:
@@ -26,18 +28,24 @@ def disable_pipe(pipe_id, store, http):
         return reject(502, "Pipe did not accept disable: " + str(error))
 
     # Step 4. A non-success answer means the Pipe is still allowed to work.
-    # Do not mark it disabled in that case.
     if response.status_code < 200 or response.status_code >= 300:
         return reject(
             502,
             "Pipe did not accept disable. Status " + str(response.status_code) + ".",
         )
 
-    # Step 5. Record the admin choice only after the Pipe accepted it.
+    # Step 5. Block the key so nothing can call the Gateway with it while disabled.
+    try:
+        litellm.block_key(pipe["virtual_key"])
+    except LiteLLMError as error:
+        return reject(502, "Virtual key was not blocked: " + error.message)
+
+    # Step 6. Record disabled only after the Pipe and the key both stopped.
     store.mark_disabled(pipe_id)
     return ok(
         {
             "id": pipe_id,
             "desiredState": "disabled",
+            "keyBlocked": True,
         }
     )

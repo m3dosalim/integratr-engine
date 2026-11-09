@@ -12,6 +12,7 @@
 #   POST /pipes/register           the register body from the pipe spec
 #   POST /pipes/ready              Pipe reports that required config is filled
 #   POST /pipes/{pipe_id}/disable  Engine tells that Pipe to stop work
+#   POST /pipes/{pipe_id}/enable   Engine tells that disabled Pipe to resume
 #   POST /pipes/{pipe_id}/remove   revoke the key, then delete the record
 #   GET  /admin/pipes/{pipe_id}    read the record, including health state
 #   GET  /admin/spend              read LiteLLM spend logs for a pipeId
@@ -27,6 +28,7 @@ from fastapi.responses import JSONResponse
 from app.bearer import read_bearer_token
 from app.database import connect, create_tables
 from app.disable_pipe import disable_pipe
+from app.enable_pipe import enable_pipe
 from app.ensure_team import ensure_single_team
 from app.health_poller import poll_loop
 from app.install_tokens import create_install_token
@@ -99,7 +101,21 @@ def create_app(settings, store, litellm, http):
             return denied
 
         # Step 2. Call the Pipe, then record disabled if it accepted.
-        result = disable_pipe(pipe_id, store, http)
+        result = disable_pipe(pipe_id, store, http, litellm)
+        return JSONResponse(status_code=result.status_code, content=result.body)
+
+    @app.post("/pipes/{pipe_id}/enable")
+    def http_enable(
+        pipe_id: str,
+        authorization: str | None = Header(default=None),
+    ):
+        # Step 1. Only an admin can tell a Pipe to resume.
+        denied = require_admin(authorization)
+        if denied is not None:
+            return denied
+
+        # Step 2. Call the Pipe, then record active if it accepted.
+        result = enable_pipe(pipe_id, store, http, litellm)
         return JSONResponse(status_code=result.status_code, content=result.body)
 
     @app.post("/pipes/{pipe_id}/remove")

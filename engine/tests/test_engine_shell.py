@@ -50,6 +50,9 @@ class MemoryStore:
     def mark_disabled(self, pipe_id):
         self.pipes[pipe_id]["desired_state"] = "disabled"
 
+    def mark_enabled(self, pipe_id):
+        self.pipes[pipe_id]["desired_state"] = "active"
+
     def set_health_state(self, pipe_id, health_state, health_reason):
         self.pipes[pipe_id]["health_state"] = health_state
         self.pipes[pipe_id]["health_reason"] = health_reason
@@ -69,7 +72,11 @@ class FakeLiteLLM:
     def __init__(self):
         self.minted = []
         self.deleted = []
+        self.blocked = []
+        self.unblocked = []
         self.fail_delete = False
+        self.fail_block = False
+        self.fail_unblock = False
         self.logs = []
 
     def generate_key(
@@ -101,6 +108,16 @@ class FakeLiteLLM:
         if self.fail_delete:
             raise LiteLLMError("delete failed")
         self.deleted.append(virtual_key)
+
+    def block_key(self, virtual_key):
+        if self.fail_block:
+            raise LiteLLMError("block failed")
+        self.blocked.append(virtual_key)
+
+    def unblock_key(self, virtual_key):
+        if self.fail_unblock:
+            raise LiteLLMError("unblock failed")
+        self.unblocked.append(virtual_key)
 
     def get_spend_logs(self, virtual_key, request_id):
         return list(self.logs)
@@ -328,7 +345,9 @@ def test_ready_disable_remove_and_spend_follow_the_spec_order():
         headers={"Authorization": "Bearer admin-token"},
     )
     assert disable_response.status_code == 200
+    assert disable_response.json()["keyBlocked"] is True
     assert http.posts == ["http://image:8080/disable"]
+    assert litellm.blocked == [key]
     assert store.get_pipe("image")["desired_state"] == "disabled"
 
     # Step 6. Spend rows join on pipeId and requestId. The raw key is not returned.
@@ -418,3 +437,86 @@ def test_disable_does_not_mark_disabled_when_the_pipe_refuses():
 
     assert response.status_code == 502
     assert store.get_pipe("image")["desired_state"] == "active"
+    assert litellm.blocked == []
+
+
+def test_disable_does_not_mark_disabled_when_the_key_will_not_block():
+    store = MemoryStore()
+    litellm = FakeLiteLLM()
+    litellm.fail_block = True
+    http = FakeHttp()
+    token = create_install_token(store).body["token"]
+    registered = register_pipe(
+        valid_body(token),
+        store,
+        litellm,
+        "http://localhost:4000",
+        "integratr",
+    )
+    app = create_app(settings(), store, litellm, http)
+    client = TestClient(app)
+    client.post(
+        "/pipes/ready",
+        headers={"Authorization": "Bearer " + registered.body["key"]},
+        json={"id": "image", "healthUrl": "http://image:8080/health"},
+    )
+
+    response = client.post(
+        "/pipes/image/disable",
+        headers={"Authorization": "Bearer admin-token"},
+    )
+
+    assert response.status_code == 502
+    assert store.get_pipe("image")["desired_state"] == "active"
+    assert litellm.blocked == []
+
+
+def test_enable_resumes_a_disabled_pipe_without_a_new_key():
+    store = MemoryStore()
+    litellm = FakeLiteLLM()
+    http = FakeHttp()
+    token = create_install_token(store).body["token"]
+    registered = register_pipe(
+        valid_body(token),
+        store,
+        litellm,
+        "http://localhost:4000",
+        "integratr",
+    )
+    key = registered.body["key"]
+    app = create_app(settings(), store, litellm, http)
+    client = TestClient(app)
+    client.post(
+        "/pipes/ready",
+        headers={"Authorization": "Bearer " + key},
+        json={"id": "image", "healthUrl": "http://image:8080/health"},
+    )
+    client.post(
+        "/pipes/image/disable",
+        headers={"Authorization": "Bearer admin-token"},
+    )
+    health_url_before = store.get_pipe("image")["health_url"]
+
+    # An active Pipe has nothing to enable.
+    store.mark_enabled("image")
+    not_disabled = client.post(
+        "/pipes/image/enable",
+        headers={"Authorization": "Bearer admin-token"},
+    )
+    assert not_disabled.status_code == 409
+    store.mark_disabled("image")
+
+    enable_response = client.post(
+        "/pipes/image/enable",
+        headers={"Authorization": "Bearer admin-token"},
+    )
+
+    assert enable_response.status_code == 200
+    assert enable_response.json()["desiredState"] == "active"
+    assert enable_response.json()["keyBlocked"] is False
+    assert litellm.unblocked == [key]
+    assert http.posts[-1] == "http://image:8080/enable"
+    assert store.get_pipe("image")["desired_state"] == "active"
+    assert store.get_pipe("image")["virtual_key"] == key
+    assert store.get_pipe("image")["health_url"] == health_url_before
+    assert len(litellm.minted) == 1
