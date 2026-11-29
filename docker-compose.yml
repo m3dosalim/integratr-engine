@@ -34,8 +34,9 @@ services:
     environment:
       DATABASE_URL: postgresql://integratr:integratr@postgres:5432/integratr
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
-      CHAT_DEFAULT_MODEL: ${CHAT_DEFAULT_MODEL:-openai/gpt-4o-mini}
+      CHAT_DEFAULT_MODEL: ${CHAT_DEFAULT_MODEL:-openrouter/openrouter/free}
       CHAT_DEFAULT_API_KEY: ${CHAT_DEFAULT_API_KEY:-sk-not-set}
+      CHAT_DEFAULT_API_BASE: ${CHAT_DEFAULT_API_BASE:-}
       IMAGE_DEFAULT_MODEL: ${IMAGE_DEFAULT_MODEL:-openai/gpt-image-1}
       IMAGE_DEFAULT_API_KEY: ${IMAGE_DEFAULT_API_KEY:-sk-not-set}
       EMBED_DEFAULT_MODEL: ${EMBED_DEFAULT_MODEL:-openai/text-embedding-3-small}
@@ -44,6 +45,8 @@ services:
       SPEECH_DEFAULT_API_KEY: ${SPEECH_DEFAULT_API_KEY:-sk-not-set}
       TRANSCRIBE_DEFAULT_MODEL: ${TRANSCRIBE_DEFAULT_MODEL:-openai/whisper-1}
       TRANSCRIBE_DEFAULT_API_KEY: ${TRANSCRIBE_DEFAULT_API_KEY:-sk-not-set}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test:
         [
@@ -70,3 +73,90 @@ services:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       ENGINE_ADMIN_TOKEN: ${ENGINE_ADMIN_TOKEN}
       HEALTH_POLL_SECONDS: ${HEALTH_POLL_SECONDS:-15}
+
+  chat:
+    build: ./chat
+    depends_on:
+      engine:
+        condition: service_started
+    ports:
+      - "4200:4200"
+    environment:
+      ENGINE_SHELL_URL: http://engine:4100
+      GATEWAY_URL: http://litellm:4000
+      CHAT_PUBLIC_BASE_URL: http://chat:4200
+      INSTALL_TOKEN: ${CHAT_INSTALL_TOKEN:-}
+      KEY_FILE: /data/chat-key.json
+    volumes:
+      - chat-key:/data
+      - ./chat/app:/app/app
+
+  image:
+    build: ./image
+    depends_on:
+      engine:
+        condition: service_started
+    ports:
+      - "4400:4400"
+    environment:
+      ENGINE_SHELL_URL: http://engine:4100
+      GATEWAY_URL: http://litellm:4000
+      IMAGE_PUBLIC_BASE_URL: http://image:4400
+      INSTALL_TOKEN: ${IMAGE_INSTALL_TOKEN:-}
+      KEY_FILE: /data/image-key.json
+      IMAGE_API_KEY: ${IMAGE_DEFAULT_API_KEY:-}
+      IMAGE_DEFAULT_MODEL: ${IMAGE_DEFAULT_MODEL:-@cf/black-forest-labs/flux-1-schnell}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+    volumes:
+      - image-key:/data
+      - ./image/app:/app/app
+
+  voice:
+    build: ./voice
+    depends_on:
+      engine:
+        condition: service_started
+    ports:
+      - "4300:4300"
+    environment:
+      ENGINE_SHELL_URL: http://engine:4100
+      GATEWAY_URL: http://litellm:4000
+      VOICE_PUBLIC_BASE_URL: http://voice:4300
+      INSTALL_TOKEN: ${VOICE_INSTALL_TOKEN:-}
+      KEY_FILE: /data/voice-key.json
+    volumes:
+      - voice-key:/data
+      - ./voice/app:/app/app
+
+  agent:
+    build: ./agent
+    depends_on:
+      engine:
+        condition: service_started
+      image:
+        condition: service_started
+    ports:
+      - "4500:4500"
+    environment:
+      ENGINE_SHELL_URL: http://engine:4100
+      GATEWAY_URL: http://litellm:4000
+      AGENT_PUBLIC_BASE_URL: http://agent:4500
+      IMAGE_PIPE_URL: http://image:4400
+      INSTALL_TOKEN: ${AGENT_INSTALL_TOKEN:-}
+      KEY_FILE: /data/agent-key.json
+      WORKSPACE_DIR: /workspace
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      CHAT_DEFAULT_API_KEY: ${CHAT_DEFAULT_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:-}
+    volumes:
+      - agent-key:/data
+      - ./agent/app:/app/app
+      - ./workspace:/workspace
+
+volumes:
+  chat-key:
+  voice-key:
+  image-key:
+  agent-key:

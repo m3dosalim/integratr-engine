@@ -1,0 +1,314 @@
+# One smolagents loop. Each turn thinks, then either answers or runs one tool.
+
+import json
+import re
+import time
+from datetime import datetime
+
+from smolagents import (
+    ActionStep,
+    ChatMessageStreamDelta,
+    FinalAnswerStep,
+    OpenAIServerModel,
+    ToolCall,
+    ToolCallingAgent,
+    ToolOutput,
+)
+
+from app.mcp_client import close_mcp_clients, open_mcp_tools
+from app.tools import build_tools
+
+
+def make_model(gateway_base, key):
+    # Step 1. The brain is the Engine alias. The pipe does not call a provider itself.
+    base = str(gateway_base or "http://litellm:4000").rstrip("/")
+    return OpenAIServerModel(
+        model_id="chat-default",
+        api_base=base + "/v1",
+        api_key=key,
+        max_tokens=4096,
+    )
+
+
+AGENT_INSTRUCTIONS = """
+Be fast and direct. Every turn, write one short decision sentence, then call ONLY ONE tool (never emit multiple tool calls in the same turn).
+Use at most one tool call when possible. Only retry a tool if it returned an error.
+As soon as a tool succeeds, immediately call final_answer with the result—never call the same tool again to refine or double-check.
+If you can answer directly, call final_answer immediately.
+Call generate_image when the user asked for pictures (use n=1..4 for multiple variations, or call it multiple times for different prompts).
+Call web_search once only when the user needs a live fact or the news.
+Call execute_python once only when the user needs a calculation or code run.
+For file and directory management in the workspace:
+- Call read_file to inspect files (txt, md, csv, json, code, pdf, docx).
+- Call write_file to create new files or overwrite.
+- Call edit_file to modify existing files by replacing text.
+- Call list_files to browse folders and see file sizes.
+- Call search_files to find files by name or search inside their content.
+- Call delete_file to remove a file or directory.
+- Call move_file to move or rename files.
+- Call copy_file to duplicate files.
+- Call create_folder to make directories.
+After completing the file operation, summarize what was done cleanly with the filename(s) in final_answer.
+For connected apps (Google Drive, Gmail, Google Calendar, GitHub, Slack):
+- First call search_app_tools(app=..., task=...) to look up the exact tool_slug and argument schema.
+- Then call run_app_tool(tool_slug=..., arguments=...) with a JSON object of arguments.
+- If an app is marked NOT connected, tell the user to connect it in Connect apps.
+For custom REST API integrations (when call_api is available):
+- If the prompt says [Use <API>] or names a configured API (like Firecrawl or Vercel), call call_api directly — NEVER substitute web_search or execute_python.
+- Once call_api succeeds, immediately call final_answer with the formatted result.
+Format final_answer with clean, minimal markdown:
+- Never dump raw JSON from API or app responses unless the user asks for raw JSON.
+- Lead with a concise 1-sentence summary, then present key details in a clean markdown table or short scannable bullet list with bold labels (e.g. **Status**, **URL**, **Created**).
+- Convert Unix/ISO timestamps into readable dates and omit noisy internal IDs unless useful.
+- When the reply includes code or file content, put it in a fenced markdown block.
+""".strip()
+
+
+def make_agent(state, on_artifact=None, extra_tools=None):
+    model = make_model(state.gateway_url, state.key)
+    tools = build_tools(state.image_pipe_url, on_artifact=on_artifact)
+    if extra_tools:
+        tools.extend(extra_tools)
+    today = datetime.now().strftime("%B %d, %Y")
+    return ToolCallingAgent(
+        tools=tools,
+        model=model,
+        instructions=f"Today's date is {today}.\n" + AGENT_INSTRUCTIONS,
+        max_steps=5,
+        stream_outputs=True,
+    )
+
+
+def _sse(payload):
+    return "data: " + json.dumps(payload) + "\n\n"
+
+
+def _image_urls(text):
+    return re.findall(
+        r"(?:data:image/[a-zA-Z0-9+/=;:,]+|https?://[^\s'\"<>]+)",
+        text,
+    )
+
+
+def _search_sources(text):
+    """Extract markdown links [title](url) from web_search output."""
+    return [
+        {"url": url, "title": title}
+        for title, url in re.findall(r"\[([^\]]+)\]\((https?://[^\)]+)\)", text)
+    ]
+
+
+def _jsonable(value):
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
+def _is_work_tool(name):
+    return name not in ("", "final_answer")
+
+
+def _usable_thought(text):
+    cleaned = str(text or "").strip()
+    if cleaned.lower() in ("", "none", "null"):
+        return ""
+    return cleaned
+
+
+def _same_text(left, right):
+    return " ".join(str(left or "").split()).lower() == " ".join(str(right or "").split()).lower()
+
+
+def _answer_argument(arguments):
+    if isinstance(arguments, dict):
+        return str(arguments.get("answer") or arguments.get("result") or "")
+    if isinstance(arguments, str):
+        return arguments
+    return ""
+
+
+def _decision_sentence(name, already_worked):
+    # Used when the model wrote the reply instead of a decision.
+    if name == "generate_image":
+        return "This needs a picture, so I'll draw it once."
+    if name == "web_search":
+        return "This needs a live lookup, so I'll search once."
+    if name == "execute_python":
+        return "This needs a calculation, so I'll run it once."
+    if name == "search_app_tools":
+        return "I'll check which connected app tool to use."
+    if name == "run_app_tool":
+        return "I'll run the connected app action now."
+    if name == "list_apis":
+        return "I'll check the configured API integrations."
+    if name == "call_api":
+        return "I'll call the API endpoint now."
+    if name == "final_answer" and already_worked:
+        return "I have the result, so I'll answer."
+    return "No tool is needed, so I'll answer directly."
+
+
+def stream_job(state, prompt):
+    artifacts = []
+    queued_artifacts = []
+
+    def on_artifact(url, prompt_text):
+        art = {"type": "image", "url": url, "title": prompt_text[:40]}
+        if not any(saved["url"] == url for saved in artifacts):
+            artifacts.append(art)
+            queued_artifacts.append(art)
+
+    mcp_clients, mcp_tools = [], []
+    agent = make_agent(state, on_artifact=on_artifact, extra_tools=mcp_tools)
+    step_num = 1
+    thought = ""
+    final_answer = None
+    already_worked = False
+    # Step 1. The first turn is thinking, before the model has chosen anything.
+    yield _sse({"type": "reasoning", "step": step_num, "text": ""})
+
+    try:
+        for item in agent.run(prompt, stream=True):
+            # Flush any pending artifacts from callback
+            while queued_artifacts:
+                art = queued_artifacts.pop(0)
+                yield _sse({"type": "artifact", "artifact": art})
+
+            # Streaming text from the model (the thinking/reasoning)
+            if isinstance(item, ChatMessageStreamDelta):
+                piece = item.content or ""
+                if piece:
+                    thought += piece
+                continue
+
+            # A tool call was decided
+            if isinstance(item, ToolCall):
+                name = str(item.name or "")
+                model_said = _usable_thought(thought)
+                answer_text = _answer_argument(item.arguments) if name == "final_answer" else ""
+
+                # Step 3. Show the decision, then start the tool. A reply is not a decision.
+                wrote_the_reply = (not model_said) or _same_text(model_said, answer_text) or (
+                    bool(answer_text) and answer_text in model_said
+                )
+                if wrote_the_reply:
+                    thought = _decision_sentence(name, already_worked)
+                else:
+                    thought = model_said
+                if thought.strip():
+                    yield _sse({"type": "reasoning", "step": step_num, "text": thought})
+
+                if _is_work_tool(name):
+                    already_worked = True
+                    yield _sse({
+                        "type": "tool",
+                        "id": str(item.id or "step-" + str(step_num)),
+                        "step": step_num,
+                        "name": name,
+                        "input": _jsonable(item.arguments or {}),
+                        "output": "",
+                        "state": "running",
+                    })
+                continue
+
+            # Tool output came back
+            if isinstance(item, ToolOutput):
+                # Flush any pending artifacts from callback immediately
+                while queued_artifacts:
+                    art = queued_artifacts.pop(0)
+                    yield _sse({"type": "artifact", "artifact": art})
+
+                call = item.tool_call
+                name = str(getattr(call, "name", "") or "")
+
+                if name == "final_answer":
+                    final_answer = item.output
+                    continue
+
+                if not _is_work_tool(name):
+                    continue
+
+                observation = str(item.observation or item.output or "")
+
+                failed = observation.lower().startswith("error") or observation.startswith("Already done")
+                yield _sse({
+                    "type": "tool",
+                    "id": str(getattr(call, "id", "") or "step-" + str(step_num)),
+                    "step": step_num,
+                    "name": name,
+                    "input": _jsonable(getattr(call, "arguments", {}) or {}),
+                    "output": observation[:4000],
+                    "state": "output-error" if failed else "output-available",
+                })
+
+                # web_search → extract and emit sources
+                if name == "web_search":
+                    sources = _search_sources(observation)
+                    if sources:
+                        yield _sse({"type": "sources", "sources": sources})
+
+                # generate_image fallback artifact extraction
+                for url in _image_urls(observation):
+                    if "http" not in url and "data:image" not in url:
+                        continue
+                    art = {"type": "image", "url": url, "title": prompt[:40]}
+                    if not any(saved["url"] == url for saved in artifacts):
+                        artifacts.append(art)
+                        yield _sse({"type": "artifact", "artifact": art})
+                continue
+
+            # Action step completed (one full agent loop turn)
+            if isinstance(item, ActionStep):
+                if item.error is not None:
+                    for call in item.tool_calls or []:
+                        name = str(getattr(call, "name", "") or "")
+                        if not _is_work_tool(name):
+                            continue
+                        yield _sse({
+                            "type": "tool",
+                            "id": str(getattr(call, "id", "") or "step-" + str(step_num)),
+                            "step": step_num,
+                            "name": name,
+                            "input": _jsonable(getattr(call, "arguments", {}) or {}),
+                            "output": str(item.error)[:4000],
+                            "state": "output-error",
+                        })
+                if getattr(item, "is_final_answer", False):
+                    continue
+                # Step 5. The tool is done and the reply is not. The next turn thinks again.
+                step_num += 1
+                thought = ""
+                yield _sse({"type": "reasoning", "step": step_num, "text": ""})
+                continue
+
+            if isinstance(item, FinalAnswerStep):
+                if final_answer is None:
+                    final_answer = getattr(item, "output", "") or ""
+
+    except Exception as error:
+        yield _sse({"type": "error", "message": str(error)})
+        return
+    finally:
+        close_mcp_clients(mcp_clients)
+
+    # Flush any remaining artifacts
+    while queued_artifacts:
+        art = queued_artifacts.pop(0)
+        yield _sse({"type": "artifact", "artifact": art})
+
+    if final_answer is None:
+        if artifacts:
+            final_answer = "I've generated the requested image for you."
+        else:
+            final_answer = "Task completed."
+
+    final_text = str(final_answer)
+    chunk_size = 24
+    for i in range(0, len(final_text), chunk_size):
+        yield _sse({"type": "answer_delta", "text": final_text[i:i + chunk_size]})
+        time.sleep(0.012)
+
+    yield _sse({"type": "answer", "text": final_text, "artifacts": artifacts})
+    yield _sse({"type": "done"})

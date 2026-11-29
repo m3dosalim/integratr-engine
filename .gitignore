@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 *.pyc
+node_modules/
+workspace/.integratr/
+chat-key.json
+voice-key.json

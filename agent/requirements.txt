@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+httpx
+pytest
+smolagents[mcp]
+mcp<2
+websockets
+openai
+markdownify
+pypdf
+python-docx

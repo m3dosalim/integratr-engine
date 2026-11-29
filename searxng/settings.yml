@@ -1,0 +1,8 @@
+# Read the documentation before extending the defaults:
+# https://docs.searxng.org/admin/settings/
+
+use_default_settings: true
+
+server:
+  secret_key: "BVxcH2r29YzgIW0BD8gMei37iZXSeoY"
+  image_proxy: true

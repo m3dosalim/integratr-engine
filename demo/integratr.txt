@@ -1,0 +1,21 @@
+Integratr is a self-hosted, open-source AI backend. The customer builds the screen. Integratr stays behind that screen. People using the app never see Integratr.
+
+Integratr has two parts: the Engine and the Pipes.
+
+The Engine stays thin. It does not answer the chat itself. LiteLLM is the gateway, on port 4000. The Engine shell is on port 4100. The shell is for joining a pipe, health, disable, and enable. A chat message does not go through port 4100. A chat message goes to a pipe, then the pipe calls the gateway on port 4000.
+
+Provider keys stay in the Engine. A pipe never holds an OpenRouter key or any other provider key. The pipe holds one virtual key. That key is allowed to use only the model names it was given, and it has a budget and a rate limit.
+
+The model names are jobs, not brand names. chat-default is the chat model. image-default makes images. embed-default turns text into vectors for search. speech-default speaks. transcribe-default turns speech into text. The Engine decides which provider sits behind each name. Every pipe uses the same names.
+
+There are five pipes. Chat answers a conversation. Agent does work with tools. Image makes pictures. Voice speaks and transcribes. Search looks through saved knowledge. A team can also add a custom pipe. Each pipe is a small service. The app calls the pipe. The pipe calls the Engine gateway.
+
+The Chat pipe listens on port 4200. Any app sends a normal chat request to POST /v1/chat/completions. The pipe asks the gateway for chat-default. The caller sends the messages every time. The pipe does not store the conversation.
+
+The Chat pipe has a localhost page at port 4200 for documents. A person can add a text file, a PDF, or an image, then open it, edit it, or remove it. Plain text is read as it is. RapidOCR reads an image, or a scanned page that has almost no text. Those pages belong to this Chat pipe. The next chat connected to the pipe can use them.
+
+Web search on the Chat pipe is optional. It stays off until it is turned on. When it is on, it still does not run for every message. It runs when the words need it, such as weather, today, price, or news.
+
+A pipe joins the Engine once. The shell returns the virtual key one time. After that, the pipe reports health. Disable stops new calls. Enable turns the same key back on. Remove deletes the key.
+
+Integratr is free and open source. The proof of the work is a running Engine and pipes that another app can call.

@@ -7,11 +7,12 @@
 # limits when no database is connected.
 
 model_list:
-  # Block 1. Chat alias.
+  # Block 1. Chat alias. OpenRouter or local Ollama both go through this name.
   - model_name: chat-default
     litellm_params:
       model: os.environ/CHAT_DEFAULT_MODEL
       api_key: os.environ/CHAT_DEFAULT_API_KEY
+      api_base: os.environ/CHAT_DEFAULT_API_BASE
 
   # Block 2. Image alias.
   - model_name: image-default
