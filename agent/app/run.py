@@ -57,10 +57,16 @@ For custom REST API integrations (when call_api is available):
 - If the prompt says [Use <API>] or names a configured API (like Firecrawl or Vercel), call call_api directly — NEVER substitute web_search or execute_python.
 - Once call_api succeeds, immediately call final_answer with the formatted result.
 Format final_answer with clean, minimal markdown:
-- Never dump raw JSON from API or app responses unless the user asks for raw JSON.
-- Lead with a concise 1-sentence summary, then present key details in a clean markdown table or short scannable bullet list with bold labels (e.g. **Status**, **URL**, **Created**).
-- Convert Unix/ISO timestamps into readable dates and omit noisy internal IDs unless useful.
-- When the reply includes code or file content, put it in a fenced markdown block.
+- Never dump raw JSON from API or app responses unless the user explicitly asks.
+- Lead with a concise 1-sentence summary (no "Here is…" or "I found…" preamble).
+- Then present key details using ONE of:
+  a) A short markdown table for structured data (columns max ~4)
+  b) A tight bullet list with **Bold label:** value pairs
+  c) A fenced code block for code or file content
+- Keep it short. Omit internal IDs, noisy fields, pagination metadata.
+- Convert Unix timestamps (e.g. 1735000000) to readable dates like "Dec 24, 2024".
+- For web/API results: show title, URL as a [link](url), and a 1-line summary. No raw HTML.
+- Never mix all three formats in one reply — pick one and be consistent.
 """.strip()
 
 
@@ -108,6 +114,24 @@ def _jsonable(value):
 
 def _is_work_tool(name):
     return name not in ("", "final_answer")
+
+
+# Smolagents injects these internal retry-guard strings into tool output when
+# the model tries to call the same tool twice. They are never useful to show.
+_INTERNAL_STOP_PREFIXES = (
+    "STOP: ",
+    "Already done",
+    "Task was already completed",
+)
+
+
+def _clean_observation(text: str) -> str:
+    """Strip smolagents internal stop messages from tool output."""
+    stripped = text.strip()
+    for prefix in _INTERNAL_STOP_PREFIXES:
+        if stripped.startswith(prefix):
+            return ""
+    return text
 
 
 def _usable_thought(text):
@@ -230,9 +254,14 @@ def stream_job(state, prompt):
                 if not _is_work_tool(name):
                     continue
 
-                observation = str(item.observation or item.output or "")
+                raw_observation = str(item.observation or item.output or "")
+                observation = _clean_observation(raw_observation)
 
-                failed = observation.lower().startswith("error") or observation.startswith("Already done")
+                # If the observation was entirely an internal stop message, skip emitting the tool event.
+                if not observation and raw_observation:
+                    continue
+
+                failed = observation.lower().startswith("error")
                 yield _sse({
                     "type": "tool",
                     "id": str(getattr(call, "id", "") or "step-" + str(step_num)),
