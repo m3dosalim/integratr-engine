@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 *.pyc
 node_modules/
+site/
 workspace/.integratr/
 chat-key.json
 voice-key.json
