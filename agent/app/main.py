@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.file_tools import read_file
 from app.gateway import gateway_url
 from app.join import JoinError, join_agent, save_key
 from app.knowledge_tools import extract_document_text
@@ -89,9 +90,11 @@ def create_app(state):
         pipe_id = str(body.get("pipe_id") or "agent").strip() or "agent"
         raw_api_ids = body.get("api_ids")
         api_ids = [str(x) for x in raw_api_ids] if isinstance(raw_api_ids, list) else None
+        raw_images = body.get("images")
+        images = [str(x) for x in raw_images if isinstance(x, str)] if isinstance(raw_images, list) else None
 
         return StreamingResponse(
-            stream_job(state, prompt, pipe_id=pipe_id, api_ids=api_ids),
+            stream_job(state, prompt, pipe_id=pipe_id, api_ids=api_ids, images=images),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -123,6 +126,16 @@ def create_app(state):
         if not ok:
             return JSONResponse(status_code=400, content={"ok": False, "error": message})
         return {"ok": True, "message": message}
+
+    @app.get("/v1/workspace/extract")
+    async def http_workspace_extract(path: str = ""):
+        rel = str(path or "").strip().lstrip("/\\")
+        if not rel:
+            return JSONResponse(status_code=400, content={"error": "path is required."})
+        content = read_file(rel)
+        if isinstance(content, str) and content.startswith("Error"):
+            return JSONResponse(status_code=400, content={"error": content})
+        return {"content": content}
 
     return app
 

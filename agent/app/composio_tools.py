@@ -193,7 +193,7 @@ def _compact_data(obj):
                     h for h in v
                     if isinstance(h, dict) and str(h.get("name", "")).lower() in _KEEP_EMAIL_HEADERS
                 ]
-            elif k in ("raw", "attachmentList", "parts") and isinstance(v, (str, list)) and len(str(v)) > 1500:
+            elif k in ("raw", "attachmentList", "parts", "payload") and isinstance(v, (str, list, dict)) and len(str(v)) > 600:
                 cleaned[k] = "[omitted large payload]"
             else:
                 cleaned[k] = _compact_data(v)
@@ -204,17 +204,37 @@ def _compact_data(obj):
 
 
 @tool
-def run_app_tool(tool_slug: str, arguments: dict | None = None) -> str:
-    """Execute a Composio app or MCP tool found via search_app_tools.
+def run_app_tool(tool_slug: str, arguments: str = "{}") -> str:
+    """Execute a Composio app or MCP tool directly (no need to call search_app_tools first for common actions).
 
     Args:
-        tool_slug: Exact tool slug returned by search_app_tools, e.g. 'GMAIL_FETCH_EMAILS' or 'SLACK_LIST_ALL_CHANNELS'.
-        arguments: JSON object of arguments for the tool, e.g. {"max_results": 5}.
+        tool_slug: Tool slug, e.g. 'GMAIL_FETCH_EMAILS', 'GMAIL_SEND_EMAIL', 'GMAIL_CREATE_EMAIL_DRAFT', 'GOOGLECALENDAR_EVENTS_LIST', 'GOOGLEDRIVE_FIND_FILE', 'SLACK_LIST_ALL_CHANNELS', 'SLACK_SENDS_A_MESSAGE_TO_A_SLACK_CHANNEL', 'GITHUB_LIST_REPOSITORY_ISSUES', or one returned by search_app_tools.
+        arguments: JSON string of arguments for the tool, e.g. '{"max_results": 5}' or '{"recipient_email": "a@b.com", "subject": "Hi", "body": "Hello"}'.
     """
     if not get_composio_key():
         return "Error: Connected apps are not configured (COMPOSIO_API_KEY missing)."
     try:
-        parsed_args = _parse_arguments(arguments if arguments is not None else {})
+        parsed_args = _parse_arguments(arguments if arguments is not None else "{}")
+        slug_upper = tool_slug.strip().upper()
+        if slug_upper in ("GMAIL_CREATE_EMAIL_DRAFT", "GMAIL_SEND_EMAIL"):
+            if "recipient_email" not in parsed_args and "to" in parsed_args:
+                to_val = parsed_args.pop("to")
+                if isinstance(to_val, list) and to_val:
+                    parsed_args["recipient_email"] = to_val[0]
+                    if len(to_val) > 1 and "extra_recipients" not in parsed_args:
+                        parsed_args["extra_recipients"] = to_val[1:]
+                elif isinstance(to_val, str) and to_val.strip():
+                    parsed_args["recipient_email"] = to_val.strip()
+            if "body" not in parsed_args:
+                for alt in ("message", "content", "text", "html_body"):
+                    if alt in parsed_args and parsed_args[alt]:
+                        parsed_args["body"] = parsed_args.pop(alt)
+                        break
+            if "subject" not in parsed_args and "title" in parsed_args:
+                parsed_args["subject"] = parsed_args.pop("title")
+            if not any(parsed_args.get(k) for k in ("recipient_email", "subject", "body")):
+                return "Error: Gmail draft/send requires at least recipient_email, subject, or body in arguments JSON."
+            parsed_args.setdefault("user_id", "me")
 
         sid = _get_session_id()
         res = _composio_request(

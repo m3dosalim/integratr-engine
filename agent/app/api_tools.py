@@ -70,6 +70,43 @@ def _parse_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _trim_nested(obj: Any, depth: int = 0) -> Any:
+    if isinstance(obj, list):
+        trimmed = [_trim_nested(item, depth + 1) for item in obj[:25]]
+        if len(obj) > 25:
+            trimmed.append(f"... ({len(obj) - 25} more items)")
+        return trimmed
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if depth >= 2 and isinstance(v, (dict, list)) and len(json.dumps(v, default=str)) > 350:
+                out[k] = f"[{len(v)} items]" if isinstance(v, list) else "[omitted nested object]"
+            elif isinstance(v, str) and len(v) > 1000:
+                out[k] = v[:1000] + "... [truncated]"
+            else:
+                out[k] = _trim_nested(v, depth + 1)
+        return out
+    return obj
+
+
+def _format_api_payload(res: httpx.Response) -> str:
+    try:
+        data = res.json()
+    except Exception:
+        text = res.text
+        return text[:10000] + "\n... [truncated]" if len(text) > 10000 else text
+
+    pretty = json.dumps(data, ensure_ascii=False, indent=2)
+    if len(pretty) <= 10000:
+        return pretty
+
+    compacted = _trim_nested(data)
+    compact_text = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+    if len(compact_text) > 12000:
+        return compact_text[:12000] + "\n... [truncated]"
+    return compact_text
+
+
 def _build_headers(api: dict[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {"accept": "application/json"}
     auth_type = str(api.get("authType") or "bearer").lower()
@@ -97,21 +134,6 @@ def build_api_tools(allowed_ids: list[str] | None = None) -> list[Any]:
         note = f" — {desc}" if desc else ""
         catalog_lines.append(f"- {name} ({base_url}){note}")
     catalog_text = "\n".join(catalog_lines)
-
-    @tool
-    def list_apis() -> str:
-        """List all enabled custom REST API integrations and their base URLs and notes."""
-        current = load_apis(allowed_ids)
-        if not current:
-            return "No custom APIs are enabled."
-        lines = []
-        for a in current:
-            name = str(a.get("name") or "")
-            base_url = str(a.get("baseUrl") or "")
-            desc = str(a.get("description") or "").strip()
-            note = f" — {desc}" if desc else ""
-            lines.append(f"- {name} ({base_url}){note}")
-        return "\n".join(lines)
 
     @tool
     def call_api(
@@ -166,12 +188,7 @@ def build_api_tools(allowed_ids: list[str] | None = None) -> list[Any]:
                     params=q_params or None,
                     json=json_body,
                 )
-            try:
-                payload = json.dumps(res.json(), ensure_ascii=False, indent=2)
-            except Exception:
-                payload = res.text
-            if len(payload) > 6000:
-                payload = payload[:6000] + "\n... [truncated]"
+            payload = _format_api_payload(res)
             return f"HTTP {res.status_code}\n{payload}"
         except Exception as e:
             return f"Error calling {api_name} ({http_method} {url}): {e}"
@@ -181,4 +198,4 @@ def build_api_tools(allowed_ids: list[str] | None = None) -> list[Any]:
         + catalog_text
     )
 
-    return [list_apis, call_api]
+    return [call_api]

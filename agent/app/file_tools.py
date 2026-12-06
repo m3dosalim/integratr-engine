@@ -70,6 +70,24 @@ def read_file(file_path: str) -> str:
         except Exception as e:
             return f"Error reading DOCX '{file_path}': {e}"
 
+    # Handle XLSX
+    if suffix == ".xlsx":
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(str(target), data_only=True)
+            sheets = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                rows = [
+                    "\t".join("" if cell is None else str(cell) for cell in row)
+                    for row in ws.iter_rows(values_only=True)
+                ]
+                sheets.append(f"## {sheet_name}\n" + "\n".join(rows))
+            extracted = "\n\n".join(sheets)
+            return extracted[:30000] + ("\n... [Truncated for brevity]" if len(extracted) > 30000 else "")
+        except Exception as e:
+            return f"Error reading XLSX '{file_path}': {e}"
+
     # Text / Code / CSV / JSON / Markdown
     try:
         content = target.read_text(encoding="utf-8", errors="replace")
@@ -79,18 +97,116 @@ def read_file(file_path: str) -> str:
     except Exception as e:
         return f"Error reading file '{file_path}': {e}"
 
+def _write_docx(target: Path, content: str) -> None:
+    import docx
+    doc = docx.Document()
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("### "):
+            doc.add_heading(line[4:].strip(), level=3)
+        elif line.startswith("## "):
+            doc.add_heading(line[3:].strip(), level=2)
+        elif line.startswith("# "):
+            doc.add_heading(line[2:].strip(), level=1)
+        elif line.startswith("- ") or line.startswith("* "):
+            doc.add_paragraph(line[2:].strip(), style="List Bullet")
+        elif len(line) > 2 and line[0].isdigit() and line[1:3] in (". ", ") "):
+            doc.add_paragraph(line[3:].strip(), style="List Number")
+        else:
+            doc.add_paragraph(line)
+    doc.save(str(target))
+
+
+def _write_pdf(target: Path, content: str) -> None:
+    from fpdf import FPDF
+    pdf = FPDF()
+    pdf.set_margins(15, 15, 15)
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.set_font("Helvetica", "", 11)
+    pdf.add_page()
+    width = pdf.epw
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
+        safe = line.encode("latin-1", "replace").decode("latin-1")
+        if not safe:
+            pdf.ln(4)
+            continue
+        pdf.set_x(pdf.l_margin)
+        if safe.startswith("### "):
+            pdf.set_font("Helvetica", "B", 12)
+            pdf.multi_cell(width, 7, safe[4:].strip())
+            pdf.ln(1)
+        elif safe.startswith("## "):
+            pdf.set_font("Helvetica", "B", 14)
+            pdf.multi_cell(width, 8, safe[3:].strip())
+            pdf.ln(2)
+        elif safe.startswith("# "):
+            pdf.set_font("Helvetica", "B", 17)
+            pdf.multi_cell(width, 9, safe[2:].strip())
+            pdf.ln(3)
+        elif safe.startswith("- ") or safe.startswith("* "):
+            pdf.set_font("Helvetica", "", 11)
+            pdf.multi_cell(width, 6, "  - " + safe[2:].strip())
+        else:
+            pdf.set_font("Helvetica", "", 11)
+            pdf.multi_cell(width, 6, safe)
+    pdf.output(str(target))
+
+
+def _write_xlsx(target: Path, content: str) -> None:
+    import csv
+    import io
+    import json
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    stripped = content.strip()
+    rows: list[list] = []
+    if stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, list) and data:
+                if isinstance(data[0], dict):
+                    headers = list(data[0].keys())
+                    rows.append(headers)
+                    for item in data:
+                        if isinstance(item, dict):
+                            rows.append([item.get(h, "") for h in headers])
+                elif isinstance(data[0], list):
+                    rows = data
+        except Exception:
+            rows = []
+    if not rows:
+        reader = csv.reader(io.StringIO(content))
+        rows = [r for r in reader if any(c.strip() for c in r)]
+    for row in rows:
+        ws.append(row)
+    wb.save(str(target))
+
+
 @tool
 def write_file(file_path: str, content: str) -> str:
-    """Create a new file or completely overwrite an existing file with the given content.
-    
+    """Create a new file or overwrite an existing file (supports .txt, .md, .docx, .pdf, .xlsx, .csv, .json, .html, code files).
+
     Args:
-        file_path: Relative path to the file (e.g. 'output.txt', 'scripts/main.py').
-        content: The text content to write into the file.
+        file_path: Relative path to the file (e.g. 'report.pdf', 'notes.docx', 'data.xlsx', 'output.txt').
+        content: Text or Markdown content (for .docx/.pdf), CSV or JSON array (for .xlsx), or raw text/code.
     """
     target = _resolve(file_path)
+    suffix = target.suffix.lower()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        if suffix == ".docx":
+            _write_docx(target, content)
+        elif suffix == ".pdf":
+            _write_pdf(target, content)
+        elif suffix == ".xlsx":
+            _write_xlsx(target, content)
+        else:
+            target.write_text(content, encoding="utf-8")
         return f"File '{_rel(target)}' created successfully ({len(content)} characters)."
     except Exception as e:
         return f"Error writing file '{file_path}': {e}"

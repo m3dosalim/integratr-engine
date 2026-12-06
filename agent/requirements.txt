@@ -9,3 +9,5 @@ openai
 markdownify
 pypdf
 python-docx
+fpdf2
+openpyxl

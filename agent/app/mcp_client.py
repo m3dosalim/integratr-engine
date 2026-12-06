@@ -1,7 +1,9 @@
 import ast
 import json
 import os
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -144,26 +146,43 @@ class McpSession:
         self.clients: list[MCPClient] = []
         self.tools: list[tuple[str, Any]] = []
         self.by_name: dict[str, Any] = {}
-        self._loaded = False
+        self._loaded_ids: set[str] = set()
 
-    def ensure_loaded(self) -> None:
-        if self._loaded:
+    def _connect_one(self, server: dict[str, Any]) -> tuple[MCPClient | None, list[tuple[str, Any]]]:
+        srv_name = str(server.get("name") or server.get("url") or "mcp")
+        try:
+            param = build_mcp_param(server)
+            client = MCPClient(param, structured_output=False)
+            server_tools = client.get_tools()
+            return client, [(srv_name, t) for t in server_tools]
+        except Exception as e:
+            print(f"[MCP] Failed to connect '{srv_name}': {e}")
+            return None, []
+
+    def ensure_loaded(self, query_hint: str = "") -> None:
+        q = str(query_hint or "").lower()
+        targets = [
+            s for s in self.servers
+            if q and str(s.get("name") or "").strip().lower() in q
+        ] if q else []
+        chosen = targets if targets else self.servers
+        pending = []
+        for s in chosen:
+            sid = str(s.get("id") or s.get("name") or s.get("url") or "")
+            if sid not in self._loaded_ids:
+                self._loaded_ids.add(sid)
+                pending.append(s)
+        if not pending:
             return
-        self._loaded = True
-        for server in self.servers:
-            srv_name = str(server.get("name") or server.get("url") or "mcp")
-            try:
-                param = build_mcp_param(server)
-                client = MCPClient(param, structured_output=False)
-                server_tools = client.get_tools()
-                self.clients.append(client)
-                for t in server_tools:
+        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+            for client, pairs in pool.map(self._connect_one, pending):
+                if client is not None:
+                    self.clients.append(client)
+                for srv_name, t in pairs:
                     t_name = str(getattr(t, "name", "") or "")
                     self.tools.append((srv_name, t))
                     if t_name and t_name not in self.by_name:
                         self.by_name[t_name] = t
-            except Exception as e:
-                print(f"[MCP] Failed to connect '{srv_name}': {e}")
 
     def close(self) -> None:
         for client in self.clients:
@@ -174,26 +193,37 @@ class McpSession:
         self.clients.clear()
 
 
-def open_mcp_tools() -> tuple[list[Any], list[Any]]:
+def open_mcp_tools(prompt_hint: str = "") -> tuple[list[Any], list[Any]]:
     enabled = [
         s
         for s in load_mcp_servers()
-        if s.get("enabled", True) and not s.get("composioSlug")
+        if s.get("enabled", True) and (s.get("url") or s.get("command"))
     ]
     if not enabled:
         return [], []
+
+    m = re.search(r"\[Use MCP:\s*([^\]]+)\]", str(prompt_hint or ""), re.IGNORECASE)
+    if m:
+        wanted = m.group(1).strip().lower()
+        scoped = [
+            s for s in enabled
+            if str(s.get("name") or "").strip().lower() == wanted
+            or wanted in str(s.get("name") or "").strip().lower()
+        ]
+        if scoped:
+            enabled = scoped
 
     session = McpSession(enabled)
     server_names = ", ".join(str(s.get("name") or "mcp") for s in enabled)
 
     @tool
     def search_mcp_tools(query: str) -> str:
-        """Search tools exposed by connected MCP servers (e.g. Vercel, Context7).
+        """Search tools exposed by connected MCP servers (e.g. Vercel, Context7, huggingface).
 
         Args:
-            query: Keywords or server name to search for (e.g. "deployment", "Vercel list", "docs").
+            query: Keywords or server name to search for (e.g. "deployment", "huggingface models", "docs").
         """
-        session.ensure_loaded()
+        session.ensure_loaded(query)
         if not session.tools:
             return f"No tools available from enabled MCP servers ({server_names})."
 
@@ -215,25 +245,34 @@ def open_mcp_tools() -> tuple[list[Any], list[Any]]:
         lines = [f"Found {len(scored)} matching MCP tools (showing top {len(top)}):"]
         for _, srv_name, t in top:
             name = str(getattr(t, "name", "") or "")
-            desc = " ".join(str(getattr(t, "description", "") or "").split())[:260]
+            desc = " ".join(str(getattr(t, "description", "") or "").split())[:900]
             inputs = getattr(t, "inputs", {}) or {}
             params = {
                 k: {
-                    "type": v.get("type", "string") if isinstance(v, dict) else "string",
-                    "description": str(v.get("description", "") if isinstance(v, dict) else "")[:160],
+                    k2: v2
+                    for k2, v2 in (
+                        ("type", v.get("type", "string")),
+                        ("description", str(v.get("description", ""))[:400]),
+                        ("items", v.get("items")),
+                        ("properties", v.get("properties")),
+                        ("enum", v.get("enum")),
+                    )
+                    if v2 is not None and v2 != ""
                 }
+                if isinstance(v, dict)
+                else {"type": "string"}
                 for k, v in inputs.items()
             }
-            lines.append(f"- {name} [{srv_name}]: {desc}\n  params: {json.dumps(params)}")
+            lines.append(f"- {name} [{srv_name}]: {desc}\n  params: {json.dumps(params)[:1500]}")
         return "\n".join(lines)
 
     @tool
-    def run_mcp_tool(tool_name: str, arguments: dict | None = None) -> str:
+    def run_mcp_tool(tool_name: str, arguments: str = "{}") -> str:
         """Run a tool from a connected MCP server. Call search_mcp_tools first to get the exact tool_name and params.
 
         Args:
             tool_name: Exact MCP tool name returned by search_mcp_tools.
-            arguments: JSON object of arguments for the tool.
+            arguments: JSON string of arguments for the tool, e.g. '{"query": "docs"}'.
         """
         session.ensure_loaded()
         requested = str(tool_name or "").strip()
@@ -250,7 +289,7 @@ def open_mcp_tools() -> tuple[list[Any], list[Any]]:
             extra = f" Closest matches: {', '.join(hint)}." if hint else ""
             return f"Error: MCP tool '{tool_name}' not found.{extra} Call search_mcp_tools first."
         try:
-            args_dict = _parse_arguments(arguments if arguments is not None else {})
+            args_dict = _parse_arguments(arguments if arguments is not None else "{}")
         except ValueError as e:
             return f"Error: {e}"
         try:
