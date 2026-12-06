@@ -15,6 +15,7 @@ from smolagents import (
     ToolOutput,
 )
 
+from app.knowledge_tools import load_pipe_instructions
 from app.mcp_client import close_mcp_clients, open_mcp_tools
 from app.tools import build_tools
 
@@ -70,16 +71,39 @@ Format final_answer with clean, minimal markdown:
 """.strip()
 
 
-def make_agent(state, on_artifact=None, extra_tools=None):
+def make_agent(
+    state,
+    on_artifact=None,
+    extra_tools=None,
+    pipe_id: str = "agent",
+    api_ids: list[str] | None = None,
+):
     model = make_model(state.gateway_url, state.key)
-    tools = build_tools(state.image_pipe_url, on_artifact=on_artifact)
+    tools = build_tools(
+        state.image_pipe_url,
+        on_artifact=on_artifact,
+        pipe_id=pipe_id,
+        api_ids=api_ids,
+    )
     if extra_tools:
         tools.extend(extra_tools)
     today = datetime.now().strftime("%B %d, %Y")
+    custom_instructions = load_pipe_instructions(pipe_id)
+    if custom_instructions:
+        instructions = (
+            f"Today's date is {today}.\n\n"
+            "MANDATORY USER INSTRUCTIONS (must be followed strictly in every final_answer, "
+            "overriding any general formatting defaults below):\n"
+            f"{custom_instructions}\n\n"
+            + AGENT_INSTRUCTIONS
+            + "\n\nREMINDER: Always apply the MANDATORY USER INSTRUCTIONS above in final_answer."
+        )
+    else:
+        instructions = f"Today's date is {today}.\n" + AGENT_INSTRUCTIONS
     return ToolCallingAgent(
         tools=tools,
         model=model,
-        instructions=f"Today's date is {today}.\n" + AGENT_INSTRUCTIONS,
+        instructions=instructions,
         max_steps=5,
         stream_outputs=True,
     )
@@ -169,12 +193,47 @@ def _decision_sentence(name, already_worked):
         return "I'll check the configured API integrations."
     if name == "call_api":
         return "I'll call the API endpoint now."
+    if name == "read_knowledge":
+        return "I'll check the stored knowledge data."
     if name == "final_answer" and already_worked:
         return "I have the result, so I'll answer."
     return "No tool is needed, so I'll answer directly."
 
 
-def stream_job(state, prompt):
+def _read_token_usage(obj) -> tuple[int, int]:
+    usage = getattr(obj, "token_usage", None)
+    if usage is None:
+        return 0, 0
+    inp = int(getattr(usage, "input_tokens", 0) or 0)
+    out = int(getattr(usage, "output_tokens", 0) or 0)
+    return inp, out
+
+
+def _collect_agent_usage(agent, acc_in: int, acc_out: int) -> dict:
+    # Prefer smolagents' monitor totals when available, otherwise use step accumulation.
+    monitor = getattr(agent, "monitor", None)
+    get_totals = getattr(monitor, "get_total_token_counts", None)
+    if callable(get_totals):
+        try:
+            totals = get_totals()
+            m_in = int(getattr(totals, "input_tokens", 0) or 0)
+            m_out = int(getattr(totals, "output_tokens", 0) or 0)
+            if m_in or m_out:
+                return {
+                    "inputTokens": m_in,
+                    "outputTokens": m_out,
+                    "totalTokens": m_in + m_out,
+                }
+        except Exception:
+            pass
+    return {
+        "inputTokens": acc_in,
+        "outputTokens": acc_out,
+        "totalTokens": acc_in + acc_out,
+    }
+
+
+def stream_job(state, prompt, pipe_id: str = "agent", api_ids: list[str] | None = None):
     artifacts = []
     queued_artifacts = []
 
@@ -185,16 +244,30 @@ def stream_job(state, prompt):
             queued_artifacts.append(art)
 
     mcp_clients, mcp_tools = [], []
-    agent = make_agent(state, on_artifact=on_artifact, extra_tools=mcp_tools)
+    agent = make_agent(
+        state,
+        on_artifact=on_artifact,
+        extra_tools=mcp_tools,
+        pipe_id=pipe_id,
+        api_ids=api_ids,
+    )
+    custom_instructions = load_pipe_instructions(pipe_id)
+    run_prompt = (
+        f"Instructions to follow strictly in final_answer:\n{custom_instructions}\n\nUser request:\n{prompt}"
+        if custom_instructions
+        else prompt
+    )
     step_num = 1
     thought = ""
     final_answer = None
     already_worked = False
+    acc_in_tokens = 0
+    acc_out_tokens = 0
     # Step 1. The first turn is thinking, before the model has chosen anything.
     yield _sse({"type": "reasoning", "step": step_num, "text": ""})
 
     try:
-        for item in agent.run(prompt, stream=True):
+        for item in agent.run(run_prompt, stream=True):
             # Flush any pending artifacts from callback
             while queued_artifacts:
                 art = queued_artifacts.pop(0)
@@ -290,6 +363,9 @@ def stream_job(state, prompt):
 
             # Action step completed (one full agent loop turn)
             if isinstance(item, ActionStep):
+                s_in, s_out = _read_token_usage(item)
+                acc_in_tokens += s_in
+                acc_out_tokens += s_out
                 if item.error is not None:
                     for call in item.tool_calls or []:
                         name = str(getattr(call, "name", "") or "")
@@ -313,6 +389,9 @@ def stream_job(state, prompt):
                 continue
 
             if isinstance(item, FinalAnswerStep):
+                s_in, s_out = _read_token_usage(item)
+                acc_in_tokens += s_in
+                acc_out_tokens += s_out
                 if final_answer is None:
                     final_answer = getattr(item, "output", "") or ""
 
@@ -339,5 +418,6 @@ def stream_job(state, prompt):
         yield _sse({"type": "answer_delta", "text": final_text[i:i + chunk_size]})
         time.sleep(0.012)
 
-    yield _sse({"type": "answer", "text": final_text, "artifacts": artifacts})
+    usage = _collect_agent_usage(agent, acc_in_tokens, acc_out_tokens)
+    yield _sse({"type": "answer", "text": final_text, "artifacts": artifacts, "usage": usage})
     yield _sse({"type": "done"})

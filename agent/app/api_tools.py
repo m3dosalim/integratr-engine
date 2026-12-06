@@ -12,7 +12,7 @@ def _config_path() -> str:
     return os.path.join(workspace, ".integratr", "apis.json")
 
 
-def load_apis() -> list[dict[str, Any]]:
+def load_apis(allowed_ids: list[str] | None = None) -> list[dict[str, Any]]:
     path = _config_path()
     if not os.path.exists(path):
         return []
@@ -20,7 +20,11 @@ def load_apis() -> list[dict[str, Any]]:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         apis = data.get("apis") or []
-        return [a for a in apis if isinstance(a, dict) and a.get("enabled", True)]
+        enabled = [a for a in apis if isinstance(a, dict) and a.get("enabled", True)]
+        if allowed_ids is not None:
+            allowed = set(allowed_ids)
+            return [a for a in enabled if str(a.get("id") or "") in allowed]
+        return enabled
     except Exception:
         return []
 
@@ -80,8 +84,8 @@ def _build_headers(api: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
-def build_api_tools() -> list[Any]:
-    apis = load_apis()
+def build_api_tools(allowed_ids: list[str] | None = None) -> list[Any]:
+    apis = load_apis(allowed_ids)
     if not apis:
         return []
 
@@ -97,7 +101,7 @@ def build_api_tools() -> list[Any]:
     @tool
     def list_apis() -> str:
         """List all enabled custom REST API integrations and their base URLs and notes."""
-        current = load_apis()
+        current = load_apis(allowed_ids)
         if not current:
             return "No custom APIs are enabled."
         lines = []
@@ -126,7 +130,7 @@ def build_api_tools() -> list[Any]:
             query: Optional query parameters as key=value or single-quoted dict, e.g. "limit=5".
             body: Optional request body for POST/PUT/PATCH as key=value or single-quoted dict, e.g. "url=https://example.com" or "{'url': 'https://example.com'}".
         """
-        apis = load_apis()
+        apis = load_apis(allowed_ids)
         needle = str(api_name or "").strip().lower()
         target = next((a for a in apis if str(a.get("name") or "").strip().lower() == needle), None)
         if not target:

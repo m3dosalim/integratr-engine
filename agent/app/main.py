@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.gateway import gateway_url
 from app.join import JoinError, join_agent, save_key
+from app.knowledge_tools import extract_document_text
 from app.mcp_client import test_mcp_server
 from app.run import stream_job
 
@@ -85,8 +86,12 @@ def create_app(state):
         if prompt == "":
             return JSONResponse(status_code=400, content={"error": "prompt is required."})
 
+        pipe_id = str(body.get("pipe_id") or "agent").strip() or "agent"
+        raw_api_ids = body.get("api_ids")
+        api_ids = [str(x) for x in raw_api_ids] if isinstance(raw_api_ids, list) else None
+
         return StreamingResponse(
-            stream_job(state, prompt),
+            stream_job(state, prompt, pipe_id=pipe_id, api_ids=api_ids),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -105,6 +110,19 @@ def create_app(state):
         if not isinstance(server, dict):
             return JSONResponse(status_code=400, content={"ok": False, "error": "server object is required."})
         return test_mcp_server(server)
+
+    @app.post("/v1/knowledge/extract")
+    async def http_knowledge_extract(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "Request body must be JSON."})
+        raw_rel = str(body.get("raw_rel_path", "")).strip()
+        text_rel = str(body.get("text_rel_path", "")).strip()
+        ok, message = extract_document_text(raw_rel, text_rel)
+        if not ok:
+            return JSONResponse(status_code=400, content={"ok": False, "error": message})
+        return {"ok": True, "message": message}
 
     return app
 

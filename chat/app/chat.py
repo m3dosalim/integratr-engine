@@ -12,7 +12,7 @@ def gateway_url(saved_base, override):
 def build_gateway_body(messages, stream, request_id):
     # Step 1. The pipe always asks for the chat alias. The caller does not choose the provider.
     spend = {"pipeId": "chat", "requestId": request_id}
-    return {
+    body = {
         "model": "chat-default",
         "messages": list(messages),
         "stream": bool(stream),
@@ -22,6 +22,9 @@ def build_gateway_body(messages, stream, request_id):
             "spend_logs_metadata": spend,
         },
     }
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    return body
 
 
 def public_error(status_code, payload):

@@ -7,6 +7,7 @@ from smolagents import tool
 from app.image_tool import make_generate_image
 from app.composio_tools import search_app_tools, run_app_tool
 from app.api_tools import build_api_tools
+from app.knowledge_tools import build_knowledge_tools
 from app.file_tools import (
     read_file,
     write_file,
@@ -69,7 +70,12 @@ def execute_python(code: str) -> str:
         sys.stderr = old_stderr
 
 
-def build_tools(image_pipe_url: str, on_artifact=None):
+def build_tools(
+    image_pipe_url: str,
+    on_artifact=None,
+    pipe_id: str = "agent",
+    api_ids: list[str] | None = None,
+):
     # One successful call per tool. A later call repeats only after a failure.
     ran = {}
     tools = []
@@ -160,7 +166,10 @@ def build_tools(image_pipe_url: str, on_artifact=None):
     tools.extend([search_app_tools, run_app_tool])
 
     # Custom REST API tools (only added when APIs are enabled in workspace/.integratr/apis.json)
-    tools.extend(build_api_tools())
+    tools.extend(build_api_tools(api_ids))
+
+    # Knowledge data tool (only added when this pipe has knowledge entries)
+    tools.extend(build_knowledge_tools(pipe_id))
 
     # File tools
     tools.extend([
