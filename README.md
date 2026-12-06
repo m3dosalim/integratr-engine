@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/9d24593b-de05-4d45-9b64-a817df7e74fe" alt="integratr" width="480">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-light.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.png">
+    <img src="assets/logo.png" alt="integratr" width="320">
+  </picture>
 </p>
 
 Integratr is a self-hosted AI backend. Your app is the screen. Integratr is the door behind it.
