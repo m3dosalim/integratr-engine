@@ -14,7 +14,7 @@ LiteLLM does the model calls, the budgets, and the spend log. This repository is
 
 ## This repo
 
-The Engine shell is here. The five Pipes are not built yet.
+The Engine shell and core Pipes (`chat`, `agent`, `voice`, `image`) are included. The Agent pipe supports single-tool-per-turn execution, multimodal vision, scoped Knowledge, custom REST APIs, MCP servers, connected apps, and workspace file generation (`.pdf`, `.docx`, `.xlsx`, `.html`, code, and text).
 
 A Pipe never receives a provider key. It receives one virtual key, a model list, and a budget. Model calls go to the Engine. The Engine talks to LiteLLM.
 

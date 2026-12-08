@@ -6,5 +6,8 @@ __pycache__/
 node_modules/
 site/
 workspace/.integratr/
+workspace/*
+!workspace/.gitkeep
+searxng/
 chat-key.json
 voice-key.json
